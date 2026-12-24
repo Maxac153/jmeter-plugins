@@ -20,8 +20,6 @@ import org.apache.jmeter.threads.JMeterThread;
 import org.apache.jmeter.threads.gui.AbstractThreadGroupGui;
 import org.apache.jmeter.util.JMeterUtils;
 import org.apache.jorphan.collections.HashTree;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import javax.swing.*;
 import javax.swing.border.BevelBorder;
@@ -36,7 +34,6 @@ public class UltimateThreadGroupGui extends AbstractThreadGroupGui
         implements TableModelListener, CellEditorListener {
 
     public static final String WIKIPAGE = "UltimateThreadGroup";
-    private static final Logger log = LoggerFactory.getLogger(UltimateThreadGroupGui.class);
     protected ConcurrentHashMap<String, AbstractGraphRow> model;
     private GraphPanelChart chart;
     public static final String[] columnIdentifiers = new String[]{
