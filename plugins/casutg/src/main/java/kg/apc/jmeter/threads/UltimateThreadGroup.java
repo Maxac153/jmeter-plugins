@@ -1,7 +1,7 @@
 package kg.apc.jmeter.threads;
 
 import kg.apc.jmeter.JMeterPluginsUtils;
-import org.apache.jmeter.gui.GuiPackage;
+import org.apache.jmeter.engine.StandardJMeterEngine;
 import org.apache.jmeter.gui.util.PowerTableModel;
 import org.apache.jmeter.testelement.TestStateListener;
 import org.apache.jmeter.testelement.property.CollectionProperty;
@@ -9,22 +9,17 @@ import org.apache.jmeter.testelement.property.JMeterProperty;
 import org.apache.jmeter.testelement.property.NullProperty;
 import org.apache.jmeter.testelement.property.PropertyIterator;
 import org.apache.jmeter.threads.JMeterThread;
+import org.apache.jmeter.threads.ListenerNotifier;
+import org.apache.jorphan.collections.ListedHashTree;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.Serializable;
-import java.util.ArrayList;
-import java.util.List;
-
-public class UltimateThreadGroup
-        extends AbstractSimpleThreadGroup
-        implements Serializable, TestStateListener {
+public class UltimateThreadGroup extends AbstractSimpleThreadGroup implements TestStateListener {
 
     private static final Logger log = LoggerFactory.getLogger(UltimateThreadGroup.class);
 
     public static final String DATA_PROPERTY = "ultimatethreadgroupdata";
     public static final String PROFILE_PROPERTY = "Profile";
-    private final boolean GUI_MODE = GuiPackage.getInstance() == null;
 
     public static final int START_THREADS_CNT_FIELD_NO = 0;
     public static final int INIT_DELAY_FIELD_NO = 1;
@@ -34,38 +29,31 @@ public class UltimateThreadGroup
 
     private PropertyIterator scheduleIT;
     private int threadsToSchedule;
-    private CollectionProperty currentRecord;
-
-    public UltimateThreadGroup() {
-        super();
-    }
+    private JMeterProperty startData;
+    private int recordThreads;
+    private long delayMs;
+    private long startupMs;
+    private long holdMs;
+    private long shutdownMs;
 
     @Override
     protected void scheduleThread(JMeterThread thread, long tgStartTime) {
-        log.debug("Scheduling thread: {}", thread.getThreadName());
-        if (threadsToSchedule < 1) {
+        while (threadsToSchedule < 1) {
             if (!scheduleIT.hasNext()) {
-                throw new RuntimeException("Not enough schedule records for thread #" + thread.getThreadName());
+                throw new IllegalStateException("Not enough schedule records for thread #" + thread.getThreadName());
             }
-
-            currentRecord = (CollectionProperty) scheduleIT.next();
-            threadsToSchedule = currentRecord.get(0).getIntValue();
+            CollectionProperty record = (CollectionProperty) scheduleIT.next();
+            recordThreads = record.get(START_THREADS_CNT_FIELD_NO).getIntValue();
+            delayMs = 1000L * record.get(INIT_DELAY_FIELD_NO).getIntValue();
+            startupMs = 1000L * record.get(STARTUP_TIME_FIELD_NO).getIntValue();
+            holdMs = 1000L * record.get(HOLD_LOAD_FOR_FIELD_NO).getIntValue();
+            shutdownMs = 1000L * record.get(SHUTDOWN_TIME_FIELD_NO).getIntValue();
+            threadsToSchedule = recordThreads;
         }
 
-        int numThreads = currentRecord.get(START_THREADS_CNT_FIELD_NO).getIntValue();
-        int initialDelay = currentRecord.get(INIT_DELAY_FIELD_NO).getIntValue();
-        int startRampUp = currentRecord.get(STARTUP_TIME_FIELD_NO).getIntValue();
-        int flightTime = currentRecord.get(HOLD_LOAD_FOR_FIELD_NO).getIntValue();
-        int endRampUp = currentRecord.get(SHUTDOWN_TIME_FIELD_NO).getIntValue();
-
-        long ascentPoint = tgStartTime + 1000L * initialDelay;
-        final int rampUpDelayForThread = (int) Math.floor(1000 * startRampUp * (double) threadsToSchedule / numThreads);
-        long startTime = ascentPoint + rampUpDelayForThread;
-        long descentPoint = startTime + 1000L * flightTime + 1000L * startRampUp - rampUpDelayForThread;
-
-        thread.setStartTime(startTime);
-        thread.setEndTime(descentPoint + (int) Math.floor(1000 * endRampUp * (double) threadsToSchedule / numThreads));
-
+        long ascentPoint = tgStartTime + delayMs;
+        thread.setStartTime(ascentPoint + startupMs * threadsToSchedule / recordThreads);
+        thread.setEndTime(ascentPoint + startupMs + holdMs + shutdownMs * threadsToSchedule / recordThreads);
         thread.setScheduled(true);
         threadsToSchedule--;
     }
@@ -85,11 +73,9 @@ public class UltimateThreadGroup
             removeProperty(PROFILE_PROPERTY);
         }
 
-        if (GUI_MODE) {
-            CollectionProperty overrideProp = getLoadFromExternalProperty();
-            if (overrideProp != null) {
-                return overrideProp;
-            }
+        CollectionProperty override = getLoadFromExternalProperty();
+        if (override != null) {
+            return override;
         }
 
         return getProperty(DATA_PROPERTY);
@@ -100,68 +86,67 @@ public class UltimateThreadGroup
     }
 
     private CollectionProperty getLoadFromExternalProperty() {
-        String loadProp = getPropertyAsString(PROFILE_PROPERTY);
-        log.debug("Profile prop: {}", loadProp);
-
-        if (loadProp != null && !loadProp.isEmpty()) {
-            //expected format : threads_schedule="spawn(1,1s,1s,1s,1s) spawn(2,1s,3s,1s,2s)"
-            log.info("GUI threads profile will be ignored");
-            PowerTableModel dataModel = new PowerTableModel(UltimateThreadGroupGui.columnIdentifiers, UltimateThreadGroupGui.columnClasses);
-            String[] chunks = loadProp.split("\\)");
-
-            for (String chunk : chunks) {
-                try {
-                    parseChunk(chunk, dataModel);
-                } catch (RuntimeException e) {
-                    log.warn("Wrong  chunk ignored: {}", chunk, e);
-                }
-            }
-
-            log.info("Setting threads profile from property {}: {}", PROFILE_PROPERTY, loadProp);
-            return JMeterPluginsUtils.tableModelRowsToCollectionProperty(dataModel, UltimateThreadGroup.DATA_PROPERTY);
+        String profile = getPropertyAsString(PROFILE_PROPERTY);
+        if (profile.isEmpty()) {
+            return null;
         }
-        return null;
+        log.debug("Using threads profile from property {}: {}", PROFILE_PROPERTY, profile);
+        PowerTableModel model = new PowerTableModel(UltimateThreadGroupGui.columnIdentifiers,
+                UltimateThreadGroupGui.columnClasses);
+        addProfileRows(profile, model);
+        return model.getRowCount() == 0 ? null
+                : JMeterPluginsUtils.tableModelRowsToCollectionProperty(model, DATA_PROPERTY);
     }
 
-    private static void parseChunk(String chunk, PowerTableModel model) {
-        log.debug("Parsing chunk: {}", chunk);
-        String[] parts = chunk.split("[(,]");
-        String loadVar = parts[0].trim();
-
-        if (loadVar.equalsIgnoreCase("spawn")) {
-            Integer[] row = new Integer[5];
-            row[START_THREADS_CNT_FIELD_NO] = Integer.parseInt(parts[1].trim());
-            row[INIT_DELAY_FIELD_NO] = JMeterPluginsUtils.getSecondsForShortString(parts[2]);
-            row[STARTUP_TIME_FIELD_NO] = JMeterPluginsUtils.getSecondsForShortString(parts[3]);
-            row[HOLD_LOAD_FOR_FIELD_NO] = JMeterPluginsUtils.getSecondsForShortString(parts[4]);
-            row[SHUTDOWN_TIME_FIELD_NO] = JMeterPluginsUtils.getSecondsForShortString(parts[5]);
-            model.addRow(row);
-        } else {
-            throw new RuntimeException("Unknown load type: " + parts[0]);
+    /** Format: spawn(1,1s,1s,1s,1s) spawn(2,1s,3s,1s,2s) */
+    static void addProfileRows(String profile, PowerTableModel model) {
+        for (String chunk : profile.split("\\)")) {
+            try {
+                String[] parts = chunk.split("[(,]");
+                if (parts.length != 6 || !parts[0].trim().equalsIgnoreCase("spawn")) {
+                    throw new IllegalArgumentException("Expected spawn(n,delay,startup,hold,shutdown)");
+                }
+                Object[] row = new Object[5];
+                row[START_THREADS_CNT_FIELD_NO] = String.valueOf(Integer.parseInt(parts[1].trim()));
+                for (int i = INIT_DELAY_FIELD_NO; i <= SHUTDOWN_TIME_FIELD_NO; i++) {
+                    row[i] = String.valueOf(JMeterPluginsUtils.getSecondsForShortString(parts[i + 1].trim()));
+                }
+                model.addRow(row);
+            } catch (RuntimeException e) {
+                log.warn("Wrong chunk ignored: {}", chunk, e);
+            }
         }
     }
 
     @Override
     public int getNumThreads() {
         int result = 0;
-
-        JMeterProperty threadValues = getData();
-        if (!(threadValues instanceof NullProperty)) {
-            CollectionProperty columns = (CollectionProperty) threadValues;
-            List<?> rows = (List<?>) columns.getObjectValue();
-            for (Object row1 : rows) {
-                CollectionProperty prop = (CollectionProperty) row1;
-                ArrayList<JMeterProperty> row = (ArrayList<JMeterProperty>) prop.getObjectValue();
-                result += row.get(0).getIntValue();
+        JMeterProperty data = startData != null ? startData : getData();
+        if (!(data instanceof NullProperty)) {
+            for (JMeterProperty row : (CollectionProperty) data) {
+                result += ((CollectionProperty) row).get(START_THREADS_CNT_FIELD_NO).getIntValue();
             }
         }
-
         return result;
     }
 
     @Override
+    public void start(int groupNum, ListenerNotifier notifier, ListedHashTree tree, StandardJMeterEngine engine) {
+        startData = getData();
+        try {
+            schedule(startData);
+            super.start(groupNum, notifier, tree, engine);
+        } finally {
+            startData = null;
+        }
+    }
+
+    @Override
     public void testStarted() {
-        JMeterProperty data = getData();
+        schedule(getData());
+    }
+
+    private void schedule(JMeterProperty data) {
         if (!(data instanceof NullProperty)) {
             scheduleIT = ((CollectionProperty) data).iterator();
         }

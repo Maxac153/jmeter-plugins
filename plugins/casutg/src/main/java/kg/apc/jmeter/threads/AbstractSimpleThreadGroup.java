@@ -1,9 +1,5 @@
 package kg.apc.jmeter.threads;
 
-import java.util.Map;
-import java.util.Map.Entry;
-import java.util.concurrent.ConcurrentHashMap;
-
 import org.apache.jmeter.engine.StandardJMeterEngine;
 import org.apache.jmeter.engine.TreeCloner;
 import org.apache.jmeter.threads.AbstractThreadGroup;
@@ -13,37 +9,25 @@ import org.apache.jmeter.threads.JMeterThread;
 import org.apache.jmeter.threads.ListenerNotifier;
 import org.apache.jmeter.util.JMeterUtils;
 import org.apache.jorphan.collections.ListedHashTree;
-import org.slf4j.LoggerFactory;
 import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 public abstract class AbstractSimpleThreadGroup extends AbstractThreadGroup {
     private static final Logger log = LoggerFactory.getLogger(AbstractSimpleThreadGroup.class);
+    private static final long WAIT_TO_DIE = JMeterUtils.getPropDefault("jmeterengine.threadstop.wait", 5 * 1000);
+    public static final String THREAD_GROUP_DISTRIBUTED_PREFIX_PROPERTY_NAME = "__jm.D_TG";
 
-    private static final long WAIT_TO_DIE = JMeterUtils.getPropDefault("jmeterengine.threadstop.wait", 5 * 1000); // 5 seconds
-    public static final String THREAD_GROUP_DISTRIBUTED_PREFIX_PROPERTY_NAME = "__jm.D_TG"; // FIXME: use JMeterUtils.THREAD_GROUP_DISTRIBUTED_PREFIX_PROPERTY_NAME when dependency is updated
-
-    // List of active threads
     protected final Map<JMeterThread, Thread> allThreads = new ConcurrentHashMap<>();
-
-    /**
-     * Is test (still) running?
-     */
-    private volatile boolean running = false;
-
-    //JMeter 2.7 Compatibility
-    private long tgStartTime = -1;
-    private static final long TOLERANCE = 1000;
-
-
-    /**
-     * No-arg constructor.
-     */
-    public AbstractSimpleThreadGroup() {
-    }
+    private volatile boolean running;
 
     protected abstract void scheduleThread(JMeterThread thread, long now);
 
-    //JMeter 2.7 compatibility
+    private static final long TOLERANCE = 1000;
+    private long tgStartTime = -1;
+
     public void scheduleThread(JMeterThread thread) {
         if (System.currentTimeMillis() - tgStartTime > TOLERANCE) {
             tgStartTime = System.currentTimeMillis();
@@ -51,70 +35,59 @@ public abstract class AbstractSimpleThreadGroup extends AbstractThreadGroup {
         scheduleThread(thread, tgStartTime);
     }
 
-
     @Override
-    public void start(int groupNum, ListenerNotifier notifier, ListedHashTree threadGroupTree, StandardJMeterEngine engine) {
+    public void start(int groupNum, ListenerNotifier notifier, ListedHashTree tree, StandardJMeterEngine engine) {
         running = true;
-
         int numThreads = getNumThreads();
+        log.info("Starting thread group number {} threads {}", groupNum, numThreads);
 
-        log.info("Starting thread group number " + groupNum + " threads " + numThreads);
+        long now = System.currentTimeMillis();
+        JMeterContext context = JMeterContextService.getContext();
+        String prefix = JMeterUtils.getPropDefault(THREAD_GROUP_DISTRIBUTED_PREFIX_PROPERTY_NAME, "");
+        String namePrefix = (prefix.isEmpty() ? "" : prefix + "-") + getName() + " " + groupNum + "-";
 
-        long now = System.currentTimeMillis(); // needs to be same time for all threads in the group
-        final JMeterContext context = JMeterContextService.getContext();
+        boolean stopTest = getOnErrorStopTest();
+        boolean stopTestNow = getOnErrorStopTestNow();
+        boolean stopThread = getOnErrorStopThread();
+        boolean nextLoop = getOnErrorStartNextLoop();
+
         for (int i = 0; running && i < numThreads; i++) {
-            JMeterThread jmThread = makeThread(groupNum, notifier, threadGroupTree, engine, i, context);
-            scheduleThread(jmThread, now); // set start and end time
-            Thread newThread = new Thread(jmThread, jmThread.getThreadName());
-            registerStartedThread(jmThread, newThread);
-            newThread.start();
+            JMeterThread jmThread = makeThread(namePrefix + (i + 1), i, notifier, tree, engine, context);
+            jmThread.setOnErrorStopTest(stopTest);
+            jmThread.setOnErrorStopTestNow(stopTestNow);
+            jmThread.setOnErrorStopThread(stopThread);
+            jmThread.setOnErrorStartNextLoop(nextLoop);
+            scheduleThread(jmThread, now);
+            Thread thread = new Thread(jmThread, jmThread.getThreadName());
+            allThreads.put(jmThread, thread);
+            thread.start();
         }
-
-        log.info("Started thread group number " + groupNum);
+        log.info("Started thread group number {}", groupNum);
     }
 
-    private void registerStartedThread(JMeterThread jMeterThread, Thread newThread) {
-        allThreads.put(jMeterThread, newThread);
-    }
+    private JMeterThread makeThread(String name, int threadNum, ListenerNotifier notifier, ListedHashTree tree,
+                                    StandardJMeterEngine engine, JMeterContext context) {
+        TreeCloner cloner = new TreeCloner(true);
+        tree.traverse(cloner);
 
-    private JMeterThread makeThread(int groupNum,
-                                    ListenerNotifier notifier, ListedHashTree threadGroupTree,
-                                    StandardJMeterEngine engine, int threadNum,
-                                    JMeterContext context) { // N.B. Context needs to be fetched in the correct thread
-        boolean onErrorStopTest = getOnErrorStopTest();
-        boolean onErrorStopTestNow = getOnErrorStopTestNow();
-        boolean onErrorStopThread = getOnErrorStopThread();
-        boolean onErrorStartNextLoop = getOnErrorStartNextLoop();
-
-        String groupName = getName();
-        String distributedPrefix = JMeterUtils.getPropDefault(THREAD_GROUP_DISTRIBUTED_PREFIX_PROPERTY_NAME, "");
-        final String threadName = distributedPrefix + (distributedPrefix.isEmpty() ? "" : "-") + groupName + " " + groupNum + "-" + (threadNum + 1);
-
-        final JMeterThread jmeterThread = new JMeterThread(cloneThreadGroupTree(threadGroupTree), this, notifier);
-        jmeterThread.setThreadNum(threadNum);
-        jmeterThread.setThreadGroup(this);
-        jmeterThread.setInitialContext(context);
-        jmeterThread.setThreadName(threadName);
-        jmeterThread.setEngine(engine);
-        jmeterThread.setOnErrorStopTest(onErrorStopTest);
-        jmeterThread.setOnErrorStopTestNow(onErrorStopTestNow);
-        jmeterThread.setOnErrorStopThread(onErrorStopThread);
-        jmeterThread.setOnErrorStartNextLoop(onErrorStartNextLoop);
-        return jmeterThread;
+        JMeterThread thread = new JMeterThread(cloner.getClonedTree(), this, notifier);
+        thread.setThreadNum(threadNum);
+        thread.setThreadGroup(this);
+        thread.setInitialContext(context);
+        thread.setThreadName(name);
+        thread.setEngine(engine);
+        return thread;
     }
 
     @Override
     public boolean stopThread(String threadName, boolean now) {
-        for (Entry<JMeterThread, Thread> entry : allThreads.entrySet()) {
-            JMeterThread thrd = entry.getKey();
-            if (thrd.getThreadName().equals(threadName)) {
-                thrd.stop();
-                thrd.interrupt();
+        for (Map.Entry<JMeterThread, Thread> entry : allThreads.entrySet()) {
+            JMeterThread thread = entry.getKey();
+            if (thread.getThreadName().equals(threadName)) {
+                thread.stop();
+                thread.interrupt();
                 if (now) {
-                    Thread t = entry.getValue();
-                    if (t != null) {
-                        t.interrupt();
-                    }
+                    entry.getValue().interrupt();
                 }
                 return true;
             }
@@ -123,37 +96,30 @@ public abstract class AbstractSimpleThreadGroup extends AbstractThreadGroup {
     }
 
     @Override
-    public JMeterThread addNewThread(int i, StandardJMeterEngine standardJMeterEngine) {
-        // TODO: Will not be implemented as the semantics of the API is unclear
+    public JMeterThread addNewThread(int delay, StandardJMeterEngine engine) {
         return null;
     }
 
     @Override
     public void threadFinished(JMeterThread thread) {
-        log.debug("Ending thread " + thread.getThreadName());
+        log.debug("Ending thread {}", thread.getThreadName());
         allThreads.remove(thread);
     }
 
     @Override
     public void tellThreadsToStop() {
         running = false;
-        for (Entry<JMeterThread, Thread> entry : allThreads.entrySet()) {
-            JMeterThread item = entry.getKey();
-            item.stop(); // set stop flag
-            item.interrupt(); // interrupt sampler if possible
-            Thread t = entry.getValue();
-            if (t != null) { // Bug 49734
-                t.interrupt(); // also interrupt JVM thread
-            }
-        }
+        allThreads.forEach((jmThread, thread) -> {
+            jmThread.stop();
+            jmThread.interrupt();
+            thread.interrupt();
+        });
     }
 
     @Override
     public void stop() {
         running = false;
-        for (JMeterThread item : allThreads.keySet()) {
-            item.stop();
-        }
+        allThreads.keySet().forEach(JMeterThread::stop);
     }
 
     @Override
@@ -163,54 +129,32 @@ public abstract class AbstractSimpleThreadGroup extends AbstractThreadGroup {
 
     @Override
     public boolean verifyThreadsStopped() {
-        boolean stoppedAll = true;
-        for (Thread t : allThreads.values()) {
-            stoppedAll = stoppedAll && verifyThreadStopped(t);
-        }
-        return stoppedAll;
+        return allThreads.values().stream().allMatch(this::verifyThreadStopped);
     }
 
     private boolean verifyThreadStopped(Thread thread) {
-        boolean stopped = true;
-        if (thread != null) {
-            if (thread.isAlive()) {
-                try {
-                    thread.join(WAIT_TO_DIE);
-                } catch (InterruptedException e) {
-                    log.debug("Interrupted", e);
-                }
-                if (thread.isAlive()) {
-                    stopped = false;
-                    log.warn("Thread won't exit: " + thread.getName());
-                }
-            }
+        join(thread);
+        if (thread.isAlive()) {
+            log.warn("Thread won't exit: {}", thread.getName());
+            return false;
         }
-        return stopped;
+        return true;
     }
 
     @Override
     public void waitThreadsStopped() {
-        for (Thread t : allThreads.values()) {
-            waitThreadStopped(t);
-        }
-    }
-
-    private void waitThreadStopped(Thread thread) {
-        if (thread != null) {
+        for (Thread thread : allThreads.values()) {
             while (thread.isAlive()) {
-                try {
-                    thread.join(WAIT_TO_DIE);
-                } catch (InterruptedException e) {
-                    log.debug("Interrupted", e);
-                }
+                join(thread);
             }
         }
     }
 
-    private ListedHashTree cloneThreadGroupTree(ListedHashTree tree) {
-        TreeCloner cloner = new TreeCloner(true);
-        tree.traverse(cloner);
-        return cloner.getClonedTree();
+    private void join(Thread thread) {
+        try {
+            thread.join(WAIT_TO_DIE);
+        } catch (InterruptedException e) {
+            log.debug("Interrupted", e);
+        }
     }
 }
-

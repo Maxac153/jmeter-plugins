@@ -21,40 +21,34 @@ import javax.swing.event.DocumentListener;
 import java.awt.*;
 import java.util.concurrent.ConcurrentHashMap;
 
-public class SteppingThreadGroupGui
-        extends AbstractThreadGroupGui {
+public class SteppingThreadGroupGui extends AbstractThreadGroupGui {
 
     private class FieldChangesListener implements DocumentListener {
+        private final JTextField field;
 
-        private final JTextField tf;
-
-        public FieldChangesListener(JTextField field) {
-            tf = field;
+        FieldChangesListener(JTextField field) {
+            this.field = field;
         }
 
         private void update() {
-            refreshPreview();
+            if (field.hasFocus()) {
+                refreshPreview();
+            }
         }
 
         @Override
         public void insertUpdate(DocumentEvent e) {
-            if (tf.hasFocus()) {
-                update();
-            }
+            update();
         }
 
         @Override
         public void removeUpdate(DocumentEvent e) {
-            if (tf.hasFocus()) {
-                update();
-            }
+            update();
         }
 
         @Override
         public void changedUpdate(DocumentEvent e) {
-            if (tf.hasFocus()) {
-                update();
-            }
+            update();
         }
     }
 
@@ -74,7 +68,6 @@ public class SteppingThreadGroupGui
     private JTextField rampUp;
 
     public SteppingThreadGroupGui() {
-        super();
         init();
         initGui();
     }
@@ -99,7 +92,6 @@ public class SteppingThreadGroupGui
 
         add(containerPanel, BorderLayout.CENTER);
 
-        // this magic LoopPanel provides functionality for thread loops
         createControllerPanel();
     }
 
@@ -109,7 +101,6 @@ public class SteppingThreadGroupGui
         initGui();
     }
 
-    // Initialise the gui field values
     private void initGui() {
         totalThreads.setText("100");
         initialDelay.setText("0");
@@ -177,15 +168,10 @@ public class SteppingThreadGroupGui
         panel.add(decUserPeriod);
         panel.add(new JLabel("seconds.", JLabel.LEFT));
 
-        registerJTextfieldForGraphRefresh(totalThreads);
-        registerJTextfieldForGraphRefresh(initialDelay);
-        registerJTextfieldForGraphRefresh(incUserCount);
-        registerJTextfieldForGraphRefresh(incUserCountBurst);
-        registerJTextfieldForGraphRefresh(incUserPeriod);
-        registerJTextfieldForGraphRefresh(flightTime);
-        registerJTextfieldForGraphRefresh(decUserCount);
-        registerJTextfieldForGraphRefresh(decUserPeriod);
-        registerJTextfieldForGraphRefresh(rampUp);
+        for (JTextField field : new JTextField[]{totalThreads, initialDelay, incUserCount, incUserCountBurst,
+                incUserPeriod, flightTime, decUserCount, decUserPeriod, rampUp}) {
+            field.getDocument().addDocumentListener(new FieldChangesListener(field));
+        }
 
         return panel;
     }
@@ -209,25 +195,21 @@ public class SteppingThreadGroupGui
     }
 
     private void refreshPreview() {
-        SteppingThreadGroup tgForPreview = new SteppingThreadGroup();
-        tgForPreview.setNumThreads(new CompoundVariable(totalThreads.getText()).execute());
-        tgForPreview.setThreadGroupDelay(new CompoundVariable(initialDelay.getText()).execute());
-        tgForPreview.setInUserCount(new CompoundVariable(incUserCount.getText()).execute());
-        tgForPreview.setInUserCountBurst(new CompoundVariable(incUserCountBurst.getText()).execute());
-        tgForPreview.setInUserPeriod(new CompoundVariable(incUserPeriod.getText()).execute());
-        tgForPreview.setOutUserCount(new CompoundVariable(decUserCount.getText()).execute());
-        tgForPreview.setOutUserPeriod(new CompoundVariable(decUserPeriod.getText()).execute());
-        tgForPreview.setFlightTime(new CompoundVariable(flightTime.getText()).execute());
-        tgForPreview.setRampUp(new CompoundVariable(rampUp.getText()).execute());
+        SteppingThreadGroup tg = new SteppingThreadGroup();
+        tg.setNumThreads(evaluate(totalThreads));
+        tg.setThreadGroupDelay(evaluate(initialDelay));
+        tg.setInUserCount(evaluate(incUserCount));
+        tg.setInUserCountBurst(evaluate(incUserCountBurst));
+        tg.setInUserPeriod(evaluate(incUserPeriod));
+        tg.setOutUserCount(evaluate(decUserCount));
+        tg.setOutUserPeriod(evaluate(decUserPeriod));
+        tg.setFlightTime(evaluate(flightTime));
+        tg.setRampUp(evaluate(rampUp));
+        updateChart(tg);
+    }
 
-        if (tgForPreview.getInUserCountAsInt() == 0) {
-            tgForPreview.setInUserCount(new CompoundVariable(totalThreads.getText()).execute());
-        }
-        if (tgForPreview.getOutUserCountAsInt() == 0) {
-            tgForPreview.setOutUserCount(new CompoundVariable(totalThreads.getText()).execute());
-        }
-
-        updateChart(tgForPreview);
+    private static String evaluate(JTextField field) {
+        return new CompoundVariable(field.getText()).execute();
     }
 
     @Override
@@ -286,25 +268,15 @@ public class SteppingThreadGroupGui
 
         long now = System.currentTimeMillis();
 
-        // test start
-        chart.setxAxisLabelRenderer(new DateTimeRenderer(DateTimeRenderer.HHMMSS, now - 1)); //-1 because row.add(thread.getStartTime() - 1, 0)
+        chart.setxAxisLabelRenderer(new DateTimeRenderer(DateTimeRenderer.HHMMSS, now - 1));
         row.add(now, 0);
-        row.add(now + tg.getThreadGroupDelayAsInt(), 0);
 
         int numThreads = tg.getNumThreads();
-
-        // users in
         for (int n = 0; n < numThreads; n++) {
             thread.setThreadNum(n);
             tg.scheduleThread(thread, now);
             row.add(thread.getStartTime() - 1, 0);
             row.add(thread.getStartTime(), 1);
-        }
-
-        // users out
-        for (int n = 0; n < numThreads; n++) {
-            thread.setThreadNum(n);
-            tg.scheduleThread(thread, now);
             row.add(thread.getEndTime() - 1, 0);
             row.add(thread.getEndTime(), -1);
         }
@@ -314,17 +286,11 @@ public class SteppingThreadGroupGui
         chart.repaint();
     }
 
-    private JPanel createControllerPanel() {
+    private void createControllerPanel() {
         loopPanel = new LoopControlPanel(false);
         LoopController looper = (LoopController) loopPanel.createTestElement();
         looper.setLoops(-1);
         looper.setContinueForever(true);
         loopPanel.configure(looper);
-        return loopPanel;
-    }
-
-    private void registerJTextfieldForGraphRefresh(final JTextField tf) {
-        tf.addActionListener(loopPanel);
-        tf.getDocument().addDocumentListener(new FieldChangesListener(tf));
     }
 }

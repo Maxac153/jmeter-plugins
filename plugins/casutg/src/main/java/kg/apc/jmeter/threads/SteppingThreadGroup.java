@@ -1,14 +1,12 @@
 package kg.apc.jmeter.threads;
 
-import org.slf4j.Logger;
-
+import org.apache.jmeter.engine.StandardJMeterEngine;
 import org.apache.jmeter.threads.JMeterThread;
-import org.slf4j.LoggerFactory;
+import org.apache.jmeter.threads.ListenerNotifier;
+import org.apache.jorphan.collections.ListedHashTree;
 
-public class SteppingThreadGroup
-        extends AbstractSimpleThreadGroup {
+public class SteppingThreadGroup extends AbstractSimpleThreadGroup {
 
-    private static final Logger log = LoggerFactory.getLogger(SteppingThreadGroup.class);
     private static final String THREAD_GROUP_DELAY = "Threads initial delay";
     private static final String INC_USER_PERIOD = "Start users period";
     private static final String INC_USER_COUNT = "Start users count";
@@ -18,64 +16,59 @@ public class SteppingThreadGroup
     private static final String FLIGHT_TIME = "flighttime";
     private static final String RAMPUP = "rampUp";
 
-    public SteppingThreadGroup() {
-        super();
+    private Plan plan;
+
+    @Override
+    public void start(int groupNum, ListenerNotifier notifier, ListedHashTree tree, StandardJMeterEngine engine) {
+        plan = new Plan();
+        try {
+            super.start(groupNum, notifier, tree, engine);
+        } finally {
+            plan = null;
+        }
     }
 
     @Override
     protected void scheduleThread(JMeterThread thread, long tgStartTime) {
+        Plan p = plan != null ? plan : new Plan();
+        int threadNum = thread.getThreadNum();
+        boolean inBurst = threadNum < p.burst;
+        int bucket = inBurst ? 0 : 1 + (threadNum - p.burst) / p.inCount;
+        int bucketSize = inBurst ? p.burst : p.inCount;
+        int position = inBurst ? threadNum : (threadNum - p.burst) % p.inCount;
 
-        int inUserCount = getInUserCountAsInt();
-        int outUserCount = getOutUserCountAsInt();
-
-        if (inUserCount == 0) {
-            inUserCount = getNumThreads();
-        }
-        if (outUserCount == 0) {
-            outUserCount = getNumThreads();
-        }
-
-        int inUserCountBurst = Math.min(getInUserCountBurstAsInt(), getNumThreads());
-        if (inUserCountBurst <= 0) {
-            inUserCountBurst = inUserCount;
-        }
-
-        int rampUpBucket = thread.getThreadNum() < inUserCountBurst ? 0
-                : 1 + (thread.getThreadNum() - inUserCountBurst) / inUserCount;
-        int rampUpBucketThreadCount = thread.getThreadNum() < inUserCountBurst ? inUserCountBurst : inUserCount;
-
-        long threadGroupDelay = 1000L * getThreadGroupDelayAsInt();
-        long ascentPoint = tgStartTime + threadGroupDelay;
-        long inUserPeriod = 1000L * getInUserPeriodAsInt();
-        long additionalRampUp = 1000L * getRampUpAsInt() / rampUpBucketThreadCount;
-        long flightTime = 1000L * getFlightTimeAsInt();
-        long outUserPeriod = 1000L * getOutUserPeriodAsInt();
-
-        long rampUpDuration = 1000L * getRampUpAsInt();
-        long iterationDuration = inUserPeriod + rampUpDuration;
-        //number of complete iteration, ie full (in user time + rampup duration) used
-        int iterationCountTotal = getNumThreads() < inUserCountBurst ? 1
-                : (int) Math.ceil((double) (getNumThreads() - inUserCountBurst) / inUserCount);
-
-        int lastIterationUserCount = (getNumThreads() - inUserCountBurst) % inUserCount;
-        if (lastIterationUserCount == 0) {
-            lastIterationUserCount = inUserCount;
-        }
-        long descentPoint = ascentPoint + iterationCountTotal * iterationDuration + (1000L * getRampUpAsInt() / inUserCount) * lastIterationUserCount + flightTime;
-
-        long rampUpBucketStartTime = ascentPoint + rampUpBucket * iterationDuration;
-        int rampUpBucketThreadPosition = thread.getThreadNum() < inUserCountBurst ? thread.getThreadNum()
-                : (thread.getThreadNum() - inUserCountBurst) % inUserCount;
-
-        long startTime = rampUpBucketStartTime + rampUpBucketThreadPosition * additionalRampUp;
-        long endTime = descentPoint + outUserPeriod * (int) Math.floor((double) thread.getThreadNum() / outUserCount);
-
-        log.debug(String.format("threadNum=%d, rampUpBucket=%d, rampUpBucketThreadCount=%d, rampUpBucketStartTime=%d, rampUpBucketThreadPosition=%d, rampUpDuration=%d, iterationDuration=%d, iterationCountTotal=%d, ascentPoint=%d, descentPoint=%d, startTime=%d, endTime=%d",
-                thread.getThreadNum(), rampUpBucket, rampUpBucketThreadCount, rampUpBucketStartTime, rampUpBucketThreadPosition, rampUpDuration, iterationDuration, iterationCountTotal, ascentPoint, descentPoint, startTime, endTime));
-
-        thread.setStartTime(startTime);
-        thread.setEndTime(endTime);
+        thread.setStartTime(tgStartTime + p.delay + bucket * p.iteration + position * (p.rampUp / bucketSize));
+        thread.setEndTime(tgStartTime + p.descentOffset + p.outPeriod * (threadNum / p.outCount));
         thread.setScheduled(true);
+    }
+
+    private final class Plan {
+        final int inCount;
+        final int outCount;
+        final int burst;
+        final long rampUp = 1000L * getRampUpAsInt();
+        final long iteration = 1000L * getInUserPeriodAsInt() + rampUp;
+        final long delay = 1000L * getThreadGroupDelayAsInt();
+        final long outPeriod = 1000L * getOutUserPeriodAsInt();
+        final long descentOffset;
+
+        Plan() {
+            int numThreads = getNumThreads();
+            int in = getInUserCountAsInt();
+            int out = getOutUserCountAsInt();
+            int initial = Math.min(getInUserCountBurstAsInt(), numThreads);
+            inCount = in == 0 ? numThreads : in;
+            outCount = out == 0 ? numThreads : out;
+            burst = initial <= 0 ? inCount : initial;
+
+            int iterations = numThreads < burst ? 1 : (int) Math.ceil((double) (numThreads - burst) / inCount);
+            int lastCount = (numThreads - burst) % inCount;
+            if (lastCount == 0) {
+                lastCount = inCount;
+            }
+            descentOffset = delay + iterations * iteration + rampUp / inCount * lastCount
+                    + 1000L * getFlightTimeAsInt();
+        }
     }
 
     public String getThreadGroupDelay() {

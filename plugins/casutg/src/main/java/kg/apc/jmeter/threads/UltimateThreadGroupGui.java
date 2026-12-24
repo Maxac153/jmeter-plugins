@@ -30,16 +30,12 @@ import javax.swing.event.ChangeEvent;
 import javax.swing.event.TableModelEvent;
 import javax.swing.event.TableModelListener;
 import java.awt.*;
-import java.util.Arrays;
 import java.util.concurrent.ConcurrentHashMap;
 
-public class UltimateThreadGroupGui
-        extends AbstractThreadGroupGui
-        implements TableModelListener,
-        CellEditorListener {
+public class UltimateThreadGroupGui extends AbstractThreadGroupGui
+        implements TableModelListener, CellEditorListener {
 
     public static final String WIKIPAGE = "UltimateThreadGroup";
-    public static final String PROFILE_PROPERTY = "Profile";
     private static final Logger log = LoggerFactory.getLogger(UltimateThreadGroupGui.class);
     protected ConcurrentHashMap<String, AbstractGraphRow> model;
     private GraphPanelChart chart;
@@ -55,11 +51,10 @@ public class UltimateThreadGroupGui
     private LoopControlPanel loopPanel;
     protected PowerTableModel tableModel;
     protected JTable grid;
-    public static final JTextField inpThreadsSchedule = new JTextField();
+    private final JTextField inpThreadsSchedule = new JTextField();
     protected ButtonPanelAddCopyRemove buttons;
 
     public UltimateThreadGroupGui() {
-        super();
         init();
     }
 
@@ -78,17 +73,20 @@ public class UltimateThreadGroupGui
         JPanel panel = new JPanel(new BorderLayout(5, 5));
         panel.setBorder(BorderFactory.createTitledBorder("Threads Schedule"));
 
-        createTableModel();
+        tableModel = new PowerTableModel(columnIdentifiers, columnClasses);
+        tableModel.addTableModelListener(this);
 
         JPanel inputPanel = new JPanel(new BorderLayout(5, 0));
-        JLabel inputLabel = new JLabel("Profile:");
-        inputPanel.add(inputLabel, BorderLayout.WEST);
+        inputPanel.add(new JLabel("Profile:"), BorderLayout.WEST);
         inputPanel.add(inpThreadsSchedule, BorderLayout.CENTER);
 
-        // ✅ Enter обрабатывает ВСЁ автоматически (JMeter var + обычный профиль)
-        inpThreadsSchedule.addActionListener(e -> loadJMeterVariableOrProfile());
+        inpThreadsSchedule.addActionListener(e -> {
+            if (!inpThreadsSchedule.getText().trim().isEmpty()) {
+                loadProfile(inpThreadsSchedule.getText().trim());
+                refreshPreview();
+            }
+        });
 
-        // Таблица
         grid = new JTable(tableModel);
         grid.getDefaultEditor(String.class).addCellEditorListener(this);
         grid.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
@@ -107,74 +105,26 @@ public class UltimateThreadGroupGui
         return panel;
     }
 
-    private void loadJMeterVariable() {
-        String fieldText = inpThreadsSchedule.getText().trim();
-        if (fieldText.isEmpty()) return;
-
-        try {
-            String resolvedValue = resolveJMeterExpression(fieldText);
-
-            if (resolvedValue != null && !resolvedValue.trim().isEmpty()) {
-                inpThreadsSchedule.setText(fieldText);
-                parseAndLoadProfile(resolvedValue);
-            } else {
-                inpThreadsSchedule.setText(fieldText);
-                parseAndLoadProfile("spawn(0,0s,0s,0s,0s)");
-            }
-        } catch (Exception e) {
-            log.error("❌ Failed to resolve '{}': {}", fieldText, e.getMessage());
+    private static String resolve(String expression) {
+        if (!expression.startsWith("${") || !expression.endsWith("}")) {
+            return expression;
         }
+        String name = expression.substring(2, expression.length() - 1);
+        if (name.startsWith("__P(") && name.endsWith(")")) {
+            name = name.substring(4, name.length() - 1);
+        }
+        String value = System.getProperty(name);
+        if (value == null) {
+            value = JMeterUtils.getProperty(name);
+        }
+        return value == null ? "" : value;
     }
 
-    private String resolveJMeterExpression(String expression) {
-        try {
-            // 1. ✅ System properties (-J или user.properties)
-            String varName = expression.substring(2, expression.length() - 1);
-            String resolved = System.getProperty(varName);
-            if (resolved != null) {
-                return resolved;
-            }
-
-            // 2. ✅ JMeter properties через JMeterUtils
-            resolved = JMeterUtils.getProperty(varName);
-            if (resolved != null) {
-                return resolved;
-            }
-
-            // 3. __P() функция - извлекаем имя свойства
-            if (varName.startsWith("__P(") && varName.endsWith(")")) {
-                String propName = varName.substring(4, varName.length() - 1);
-                resolved = System.getProperty(propName);
-                if (resolved != null) return resolved;
-                resolved = JMeterUtils.getProperty(propName);
-                if (resolved != null) return resolved;
-            }
-
-        } catch (Exception e) {
-            log.debug("Failed to resolve JMeter expression: {}", expression, e);
-        }
-
-        return null;
-    }
-
-
-    private void loadJMeterVariableOrProfile() {
-        String fieldText = inpThreadsSchedule.getText().trim();
-        log.debug("Processing field: '{}'", fieldText);
-
-        // Пробуем как JMeter выражение
-        String resolved = resolveJMeterExpression(fieldText);
-
-        if (resolved != null && !resolved.trim().isEmpty()) {
-            // ✅ Успешно разрешили JMeter переменную
-            inpThreadsSchedule.setText(fieldText);
-            parseAndLoadProfile(resolved);
-            log.info("✅ Loaded JMeter var '{}' → {}", fieldText, resolved);
-        } else if (!fieldText.isEmpty()) {
-            // ✅ Обычный профиль
-            parseAndLoadProfile(fieldText);
-            log.info("✅ Loaded profile: {}", fieldText);
-        }
+    private void loadProfile(String text) {
+        tableModel.removeTableModelListener(this);
+        tableModel.clearData();
+        UltimateThreadGroup.addProfileRows(resolve(text), tableModel);
+        tableModel.addTableModelListener(this);
     }
 
     @Override
@@ -205,8 +155,7 @@ public class UltimateThreadGroupGui
         if (tg instanceof UltimateThreadGroup) {
             UltimateThreadGroup utg = (UltimateThreadGroup) tg;
 
-            // Сохраняем значение профиля
-            utg.setProperty(PROFILE_PROPERTY, inpThreadsSchedule.getText());
+            utg.setProperty(UltimateThreadGroup.PROFILE_PROPERTY, inpThreadsSchedule.getText());
 
             CollectionProperty rows = JMeterPluginsUtils.tableModelRowsToCollectionProperty(tableModel, UltimateThreadGroup.DATA_PROPERTY);
             utg.setData(rows);
@@ -220,131 +169,31 @@ public class UltimateThreadGroupGui
         super.configure(tg);
         UltimateThreadGroup utg = (UltimateThreadGroup) tg;
 
-        if (tableModel == null) {
-            createTableModel();
-            if (grid != null) {
-                grid.setModel(tableModel);
-            }
-        }
-
         tableModel.removeTableModelListener(this);
-
-        // Загружаем таблицу из .jmx
-        JMeterProperty threadValues = utg.getData();
-        if (!(threadValues instanceof NullProperty)) {
-            JMeterPluginsUtils.collectionPropertyToTableModelRows((CollectionProperty) threadValues, tableModel);
+        JMeterProperty data = utg.getData();
+        if (!(data instanceof NullProperty)) {
+            JMeterPluginsUtils.collectionPropertyToTableModelRows((CollectionProperty) data, tableModel);
         }
-
-        // Загружаем сохраненное значение поля (может содержать ${var})
-        String savedProfile = utg.getPropertyAsString(PROFILE_PROPERTY, "");
-        inpThreadsSchedule.setText(savedProfile);
-
-        // Пробуем загрузить если это JMeter var
-        if (savedProfile.startsWith("${") && savedProfile.endsWith("}")) {
-            loadJMeterVariable();
-        } else if (!savedProfile.trim().isEmpty()) {
-            parseAndLoadProfile(savedProfile);
-        }
-
         tableModel.addTableModelListener(this);
+
+        String profile = utg.getPropertyAsString(UltimateThreadGroup.PROFILE_PROPERTY, "");
+        inpThreadsSchedule.setText(profile);
+        if (!profile.trim().isEmpty()) {
+            loadProfile(profile.trim());
+        }
 
         TestElement te = (TestElement) tg.getProperty(AbstractThreadGroup.MAIN_CONTROLLER).getObjectValue();
         if (te != null) {
             loopPanel.configure(te);
         }
         buttons.checkDeleteButtonStatus();
-        updateUI();
+        refreshPreview();
     }
 
-    /**
-     * Парсит профиль и заполняет таблицу данными
-     * Формат: spawn(15,1s,1s,1s,1s) spawn(40,1s,3s,1s,2s)
-     */
-    private void parseAndLoadProfile(String profileText) {
-        log.debug("Parsing profile: '{}'", profileText);
-
-        if (tableModel == null) {
-            log.error("❌ tableModel is null");
-            return;
-        }
-
-        tableModel.removeTableModelListener(this);
-        tableModel.clearData();
-
-        try {
-            String[] spawnGroups = profileText.split("\\s+");
-            log.debug("Found {} spawn groups", spawnGroups.length);
-
-            for (int i = 0; i < spawnGroups.length; i++) {
-                String spawnGroup = spawnGroups[i].trim();
-                log.debug("Processing spawn[{}]: '{}'", i, spawnGroup);
-
-                if (!spawnGroup.startsWith("spawn(")) {
-                    log.debug("Skipping invalid: {}", spawnGroup);
-                    continue;
-                }
-
-                String params = spawnGroup.substring(6, spawnGroup.length() - 1).trim();
-                String[] values = params.split(",");
-                log.debug("Params: {}", Arrays.toString(values));
-
-                if (values.length == 5) {
-                    String[] parsed = {
-                            parseNumber(values[0].trim()),
-                            parseDuration(values[1].trim()),
-                            parseDuration(values[2].trim()),
-                            parseDuration(values[3].trim()),
-                            parseDuration(values[4].trim())
-                    };
-
-                    log.debug("Parsed: {}", Arrays.toString(parsed));
-
-                    // Добавляем только если НЕ пустые значения
-                    if (!parsed[0].isEmpty() && parsed[0].matches("\\d+")) {
-                        tableModel.addNewRow();
-                        int rowIndex = tableModel.getRowCount() - 1;
-                        for (int col = 0; col < 5; col++) {
-                            tableModel.setValueAt(parsed[col], rowIndex, col);
-                        }
-                        log.debug("✅ Added row {}: {}", rowIndex, Arrays.toString(parsed));
-                    } else {
-                        log.warn("❌ Invalid threads count: '{}'", parsed[0]);
-                    }
-                } else {
-                    log.warn("❌ Expected 5 params, got {}", values.length);
-                }
-            }
-        } catch (Exception e) {
-            log.error("❌ Parse error: {}", e.getMessage(), e);
-        } finally {
-            tableModel.addTableModelListener(this);
-            SwingUtilities.invokeLater(() -> {
-                grid.revalidate();
-                grid.repaint();
-                updateUI();
-            });
-        }
-    }
-
-    private String parseNumber(String value) {
-        if (value == null) return "";
-        return value.trim().replaceAll("[^0-9]", "");
-    }
-
-    private String parseDuration(String value) {
-        if (value == null) return "";
-        return value.trim().replace("s", "").replaceAll("[^0-9]", "");
-    }
-
-    @Override
-    public void updateUI() {
-        super.updateUI();
-
-        if (tableModel != null) {
-            UltimateThreadGroup utgForPreview = new UltimateThreadGroup();
-            utgForPreview.setData(JMeterPluginsUtils.tableModelRowsToCollectionPropertyEval(tableModel, UltimateThreadGroup.DATA_PROPERTY));
-            updateChart(utgForPreview);
-        }
+    private void refreshPreview() {
+        UltimateThreadGroup tg = new UltimateThreadGroup();
+        tg.setData(JMeterPluginsUtils.tableModelRowsToCollectionPropertyEval(tableModel, UltimateThreadGroup.DATA_PROPERTY));
+        updateChart(tg);
     }
 
     private void updateChart(UltimateThreadGroup tg) {
@@ -362,29 +211,17 @@ public class UltimateThreadGroupGui
 
         long now = System.currentTimeMillis();
 
-        // -1 because row.add(thread.getStartTime() - 1, 0)
         chart.setxAxisLabelRenderer(new DateTimeRenderer(DateTimeRenderer.HHMMSS, now - 1));
         chart.setForcedMinX(now);
-
         row.add(now, 0);
 
-        // users in
         int numThreads = tg.getNumThreads();
-        log.debug("Num Threads: " + numThreads);
         for (int n = 0; n < numThreads; n++) {
             thread.setThreadNum(n);
             thread.setThreadName(Integer.toString(n));
             tg.scheduleThread(thread, now);
             row.add(thread.getStartTime() - 1, 0);
             row.add(thread.getStartTime(), 1);
-        }
-
-        tg.testStarted();
-        // users out
-        for (int n = 0; n < tg.getNumThreads(); n++) {
-            thread.setThreadNum(n);
-            thread.setThreadName(Integer.toString(n));
-            tg.scheduleThread(thread, now);
             row.add(thread.getEndTime() - 1, 0);
             row.add(thread.getEndTime(), -1);
         }
@@ -413,29 +250,24 @@ public class UltimateThreadGroupGui
         return chart;
     }
 
+    @Override
     public void tableChanged(TableModelEvent e) {
-        updateUI();
+        refreshPreview();
     }
 
-    private void createTableModel() {
-        if (tableModel == null) {
-            tableModel = new PowerTableModel(columnIdentifiers, columnClasses);
-            tableModel.addTableModelListener(this);
-        }
-    }
-
-
+    @Override
     public void editingStopped(ChangeEvent e) {
-        updateUI();
+        refreshPreview();
     }
 
+    @Override
     public void editingCanceled(ChangeEvent e) {
-        // no action needed
     }
 
     @Override
     public void clearGui() {
         super.clearGui();
+        inpThreadsSchedule.setText("");
         tableModel.clearData();
     }
 }
